@@ -5,16 +5,18 @@ use futures::{FutureExt, Stream, StreamExt, future::BoxFuture};
 use gpui::{App, AppContext, AsyncApp, Context, Entity, SharedString, Task};
 use http_client::{CustomHeaders, HttpClient};
 use language_model::{
-    ApiKeyConfiguration, ApiKeyState, AuthenticateError, EnvVar, IconOrSvg, LanguageModel,
-    LanguageModelCompletionError, LanguageModelCompletionEvent, LanguageModelId, LanguageModelName,
-    LanguageModelProvider, LanguageModelProviderId, LanguageModelProviderName,
-    LanguageModelProviderState, LanguageModelRequest, LanguageModelToolChoice,
-    LanguageModelToolResultContent, LanguageModelToolSchemaFormat, LanguageModelToolUse,
-    MessageContent, ProviderSettingsView, RateLimiter, Role, StopReason, TokenUsage, env_var,
+    ApiKeyConfiguration, ApiKeyState, AuthenticateError, EnvVar, FastModeConfirmation, IconOrSvg,
+    LanguageModel, LanguageModelCompletionError, LanguageModelCompletionEvent,
+    LanguageModelEffortLevel, LanguageModelId, LanguageModelName, LanguageModelProvider,
+    LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
+    LanguageModelRequest, LanguageModelToolChoice, LanguageModelToolResultContent,
+    LanguageModelToolSchemaFormat, LanguageModelToolUse, MessageContent, ProviderSettingsView,
+    RateLimiter, Role, Speed, StopReason, TokenUsage, env_var,
 };
 use open_ai::completion::ReasoningDetailsAccumulator;
 use open_router::{
-    Model, ModelMode as OpenRouterModelMode, OPEN_ROUTER_API_URL, ResponseStreamEvent, list_models,
+    Model, ModelMode as OpenRouterModelMode, OPEN_ROUTER_API_URL, ReasoningEffort,
+    ResponseStreamEvent, list_models,
 };
 use settings::{OpenRouterAvailableModel as AvailableModel, Settings, SettingsStore};
 use sha2::{Digest as _, Sha256};
@@ -272,6 +274,17 @@ impl LanguageModelProvider for OpenRouterLanguageModelProvider {
         self.state
             .update(cx, |state, cx| state.set_api_key(api_key, cx))
     }
+
+    fn fast_mode_confirmation(&self, _cx: &App) -> Option<FastModeConfirmation> {
+        Some(FastModeConfirmation {
+            title: "Enable Fast Mode for OpenRouter?".into(),
+            message: "Fast mode asks OpenRouter to route requests to the highest-throughput \
+                provider serving the model. That provider may charge more per token than the \
+                one OpenRouter would otherwise pick, and load balancing across providers is \
+                disabled while it is on."
+                .into(),
+        })
+    }
 }
 
 pub struct OpenRouterLanguageModel {
@@ -354,6 +367,14 @@ impl LanguageModel for OpenRouterLanguageModel {
         matches!(self.model.mode, OpenRouterModelMode::Thinking { .. })
     }
 
+    fn supported_effort_levels(&self) -> Vec<LanguageModelEffortLevel> {
+        supported_thinking_effort_levels(&self.model)
+    }
+
+    fn supports_fast_mode(&self) -> bool {
+        true
+    }
+
     fn tool_input_format(&self) -> LanguageModelToolSchemaFormat {
         let model_id = self.model.id().trim().to_lowercase();
         if model_id.contains("gemini") || model_id.contains("grok") {
@@ -415,6 +436,68 @@ impl LanguageModel for OpenRouterLanguageModel {
     }
 }
 
+fn supported_thinking_effort_levels(model: &Model) -> Vec<LanguageModelEffortLevel> {
+    if !matches!(model.mode, OpenRouterModelMode::Thinking { .. }) {
+        return Vec::new();
+    }
+
+    open_router::SUPPORTED_REASONING_EFFORTS
+        .into_iter()
+        .map(|effort| LanguageModelEffortLevel {
+            name: effort.label().into(),
+            value: effort.value().into(),
+            is_default: effort == open_router::DEFAULT_REASONING_EFFORT,
+        })
+        .collect()
+}
+
+fn selected_thinking_effort(request: &LanguageModelRequest) -> Option<ReasoningEffort> {
+    request
+        .thinking_effort
+        .as_deref()
+        .and_then(|effort| effort.parse::<ReasoningEffort>().ok())
+        .filter(|effort| open_router::SUPPORTED_REASONING_EFFORTS.contains(effort))
+}
+
+fn reasoning_for_request(
+    request: &LanguageModelRequest,
+    model: &Model,
+) -> Option<open_router::Reasoning> {
+    if !request.thinking_allowed {
+        return None;
+    }
+    let OpenRouterModelMode::Thinking { budget_tokens } = model.mode else {
+        return None;
+    };
+
+    // OpenRouter rejects requests that carry both an effort and a token budget,
+    // so the explicitly selected effort replaces the model's budget.
+    let effort = selected_thinking_effort(request);
+    Some(open_router::Reasoning {
+        max_tokens: if effort.is_some() {
+            None
+        } else {
+            budget_tokens
+        },
+        effort,
+        exclude: Some(false),
+        enabled: Some(true),
+    })
+}
+
+fn provider_routing_for_request(
+    request: &LanguageModelRequest,
+    model: &Model,
+) -> Option<open_router::Provider> {
+    let mut provider = model.provider.clone();
+    if request.speed == Some(Speed::Fast) {
+        provider
+            .get_or_insert_with(open_router::Provider::default)
+            .sort = Some(open_router::THROUGHPUT_SORT.to_string());
+    }
+    provider
+}
+
 pub fn into_open_router(
     request: LanguageModelRequest,
     model: &Model,
@@ -433,6 +516,8 @@ pub fn into_open_router(
     // If we ever have a more formal distionction between the models in the future,
     // we should revise this to use that instead.
     let is_anthropic_model = model.id().starts_with("anthropic/");
+    let reasoning = reasoning_for_request(&request, model);
+    let provider = provider_routing_for_request(&request, model);
     let session_id = open_router_session_id(request.thread_id);
 
     let mut messages = Vec::new();
@@ -576,18 +661,7 @@ pub fn into_open_router(
             None
         },
         usage: open_router::RequestUsage { include: true },
-        reasoning: if request.thinking_allowed
-            && let OpenRouterModelMode::Thinking { budget_tokens } = model.mode
-        {
-            Some(open_router::Reasoning {
-                effort: None,
-                max_tokens: budget_tokens,
-                exclude: Some(false),
-                enabled: Some(true),
-            })
-        } else {
-            None
-        },
+        reasoning,
         tools: request
             .tools
             .into_iter()
@@ -615,7 +689,7 @@ pub fn into_open_router(
             LanguageModelToolChoice::Any => open_router::ToolChoice::Required,
             LanguageModelToolChoice::None => open_router::ToolChoice::None,
         }),
-        provider: model.provider.clone(),
+        provider,
     })
 }
 
@@ -1081,6 +1155,160 @@ mod tests {
             }
             other => panic!("Expected usage update event, got: {other:?}"),
         }
+    }
+
+    fn thinking_model() -> open_router::Model {
+        open_router::Model::new(
+            "openai/gpt-5",
+            Some("GPT-5"),
+            Some(400000),
+            Some(true),
+            Some(false),
+            Some(OpenRouterModelMode::Thinking {
+                budget_tokens: Some(4096),
+            }),
+            None,
+        )
+    }
+
+    fn user_request() -> LanguageModelRequest {
+        LanguageModelRequest {
+            messages: vec![language_model::LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![MessageContent::Text("Hello".to_string())],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    async fn test_effort_levels_are_only_offered_for_thinking_models() {
+        let levels = supported_thinking_effort_levels(&thinking_model());
+        let values = levels
+            .iter()
+            .map(|level| level.value.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(values, ["low", "medium", "high"]);
+        assert_eq!(
+            levels
+                .iter()
+                .find(|level| level.is_default)
+                .map(|level| level.value.as_ref()),
+            Some("medium")
+        );
+
+        let non_thinking = open_router::Model::new(
+            "openai/gpt-4o",
+            Some("GPT-4o"),
+            Some(128000),
+            Some(true),
+            Some(false),
+            None,
+            None,
+        );
+        assert!(supported_thinking_effort_levels(&non_thinking).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_selected_effort_replaces_the_model_token_budget() {
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("high".to_string()),
+            ..user_request()
+        };
+
+        let result = into_open_router(request, &thinking_model(), None).unwrap();
+        let reasoning = result.reasoning.expect("reasoning");
+
+        assert_eq!(reasoning.effort, Some(ReasoningEffort::High));
+        assert_eq!(reasoning.max_tokens, None);
+    }
+
+    #[gpui::test]
+    async fn test_token_budget_is_used_when_no_effort_is_selected() {
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            ..user_request()
+        };
+
+        let result = into_open_router(request, &thinking_model(), None).unwrap();
+        let reasoning = result.reasoning.expect("reasoning");
+
+        assert_eq!(reasoning.effort, None);
+        assert_eq!(reasoning.max_tokens, Some(4096));
+    }
+
+    #[gpui::test]
+    async fn test_unsupported_effort_falls_back_to_the_token_budget() {
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("minimal".to_string()),
+            ..user_request()
+        };
+
+        let result = into_open_router(request, &thinking_model(), None).unwrap();
+        let reasoning = result.reasoning.expect("reasoning");
+
+        assert_eq!(reasoning.effort, None);
+        assert_eq!(reasoning.max_tokens, Some(4096));
+    }
+
+    #[gpui::test]
+    async fn test_effort_is_dropped_when_thinking_is_not_allowed() {
+        let request = LanguageModelRequest {
+            thinking_allowed: false,
+            thinking_effort: Some("high".to_string()),
+            ..user_request()
+        };
+
+        let result = into_open_router(request, &thinking_model(), None).unwrap();
+
+        assert!(result.reasoning.is_none());
+    }
+
+    #[gpui::test]
+    async fn test_fast_mode_sorts_providers_by_throughput() {
+        let request = LanguageModelRequest {
+            speed: Some(Speed::Fast),
+            ..user_request()
+        };
+
+        let result = into_open_router(request, &thinking_model(), None).unwrap();
+        let provider = result.provider.expect("provider routing");
+
+        assert_eq!(provider.sort.as_deref(), Some(open_router::THROUGHPUT_SORT));
+        assert!(provider.allow_fallbacks);
+    }
+
+    #[gpui::test]
+    async fn test_fast_mode_preserves_configured_provider_routing() {
+        let mut model = thinking_model();
+        model.provider = Some(open_router::Provider {
+            only: Some(vec!["openai".to_string()]),
+            ..Default::default()
+        });
+        let request = LanguageModelRequest {
+            speed: Some(Speed::Fast),
+            ..user_request()
+        };
+
+        let result = into_open_router(request, &model, None).unwrap();
+        let provider = result.provider.expect("provider routing");
+
+        assert_eq!(
+            provider.only.as_deref(),
+            Some(["openai".to_string()].as_ref())
+        );
+        assert_eq!(provider.sort.as_deref(), Some(open_router::THROUGHPUT_SORT));
+    }
+
+    #[gpui::test]
+    async fn test_standard_speed_leaves_provider_routing_untouched() {
+        let result = into_open_router(user_request(), &thinking_model(), None).unwrap();
+
+        assert!(result.provider.is_none());
     }
 
     #[gpui::test]

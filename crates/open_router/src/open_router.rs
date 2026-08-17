@@ -3,6 +3,7 @@ use futures::{AsyncReadExt, StreamExt, stream::BoxStream};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt, http,
 };
+pub use language_model_core::ReasoningEffort;
 use open_ai::ChatCompletionStreamEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +17,25 @@ use thiserror::Error;
 
 pub const OPEN_ROUTER_API_URL: &str = "https://openrouter.ai/api/v1";
 const OPEN_ROUTER_APP_TITLE: &str = "Zed";
+
+/// The reasoning effort levels OpenRouter normalizes for every upstream
+/// provider that supports reasoning: providers that only accept a token budget
+/// (e.g. Anthropic) have the effort translated into one, and providers that
+/// only accept an effort receive it directly. `minimal` is deliberately absent
+/// because only the GPT-5 family accepts it.
+pub const SUPPORTED_REASONING_EFFORTS: [ReasoningEffort; 3] = [
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+];
+
+/// The effort OpenRouter itself falls back to when reasoning is enabled without
+/// an explicit effort or token budget.
+pub const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Medium;
+
+/// Value for [`Provider::sort`] that routes a request to the highest-throughput
+/// upstream provider for the model, which is how fast mode is expressed here.
+pub const THROUGHPUT_SORT: &str = "throughput";
 
 fn extract_retry_after(headers: &http::HeaderMap) -> Option<std::time::Duration> {
     if let Some(reset) = headers.get("X-RateLimit-Reset") {
@@ -201,7 +221,7 @@ pub struct FunctionDefinition {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Reasoning {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
+    pub effort: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -599,17 +599,32 @@ pub struct OpenRouterAvailableModel {
 #[with_fallible_options]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct OpenRouterProvider {
-    order: Option<Vec<String>>,
+    pub order: Option<Vec<String>>,
     #[serde(default = "default_true")]
-    allow_fallbacks: bool,
+    pub allow_fallbacks: bool,
     #[serde(default)]
-    require_parameters: bool,
+    pub require_parameters: bool,
     #[serde(default)]
-    data_collection: DataCollection,
-    only: Option<Vec<String>>,
-    ignore: Option<Vec<String>>,
-    quantizations: Option<Vec<String>>,
-    sort: Option<String>,
+    pub data_collection: DataCollection,
+    pub only: Option<Vec<String>>,
+    pub ignore: Option<Vec<String>>,
+    pub quantizations: Option<Vec<String>>,
+    pub sort: Option<String>,
+}
+
+impl Default for OpenRouterProvider {
+    fn default() -> Self {
+        Self {
+            order: None,
+            allow_fallbacks: default_true(),
+            require_parameters: false,
+            data_collection: DataCollection::default(),
+            only: None,
+            ignore: None,
+            quantizations: None,
+            sort: None,
+        }
+    }
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
