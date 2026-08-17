@@ -70,6 +70,16 @@ You can add custom models to the OpenRouter provider in settings:
 
 Custom model entries support fields such as `name`, `display_name`, `max_tokens`, `max_output_tokens`, `max_completion_tokens`, `supports_tools`, `supports_images`, and `mode`.
 
+### OpenRouter Thinking Effort {#openrouter-thinking-effort}
+
+Models that support reasoning expose a **Low**, **Medium**, or **High** effort selector in the Agent Panel, defaulting to Medium. OpenRouter translates the effort for each upstream provider, so it works for models that take a reasoning token budget as well as models that take an effort directly.
+
+Because OpenRouter does not accept an effort and a token budget in the same request, the selected effort replaces the `budget_tokens` value from a custom model's `mode`.
+
+### OpenRouter Fast Mode {#openrouter-fast-mode}
+
+Fast mode asks OpenRouter to route the request to the highest-throughput provider serving the model, by sending `"sort": "throughput"` in the provider routing preferences. That provider may charge more per token than the one OpenRouter would otherwise pick, and load balancing across providers is disabled while fast mode is on. When it is enabled, it overrides the `sort` field of a custom model's `provider` object; the other routing fields still apply.
+
 ### OpenRouter Provider Routing {#openrouter-provider-routing}
 
 You can control how OpenRouter routes a custom model request among upstream providers with the `provider` object on each model entry.
